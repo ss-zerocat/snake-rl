@@ -1,0 +1,5 @@
+__pycache__
+results
+baselines/results/models_weights
+*.gif
+*.csv
