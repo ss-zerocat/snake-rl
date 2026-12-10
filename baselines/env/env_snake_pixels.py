@@ -3,12 +3,17 @@ from typing import Any
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
+from collections import deque
 
 
 class SnakePixelEnv(gym.Env):
     metadata = {"render_modes": ["rgb_array"], "render_fps": 10}
 
-    DISTANCE_REWARD = 0.5
+    SHAPING_GAMMA = 0.99
+    DISTANCE_REWARD = 0.2
+    STEP_REWARD = -0.01
+    APPLE_REWARD = 25.0
+    COLLISION_REWARD = -10.0
 
     EMPTY_COLOR = np.array([25, 29, 35], dtype=np.uint8)
     GRID_COLOR = np.array([57, 65, 75], dtype=np.uint8)
@@ -175,6 +180,62 @@ class SnakePixelEnv(gym.Env):
 
         return image
 
+    def _bfs_distance(
+        self,
+        start: tuple[int, int],
+        target: tuple[int, int],
+        snake: list[list[int]],
+        direction: int,
+    ) -> int | None:
+        if start == target:
+            return 0
+
+        blocked = {tuple(segment) for segment in snake[1:-1]}
+
+        blocked.add(start)
+
+        queue = deque([(start[0], start[1], direction, 0)])
+
+        visited = {(start[0], start[1], direction)}
+
+        while queue:
+            x, y, current_direction, distance = queue.popleft()
+
+            for turn in (-1, 0, 1):
+                next_direction = (current_direction + turn) % 4
+
+                dx, dy = self._MOVES[next_direction]
+
+                next_x = x + dx
+                next_y = y + dy
+
+                next_position = (next_x, next_y)
+
+                if (
+                    next_x < 0
+                    or next_x >= self.grid_size
+                    or next_y < 0
+                    or next_y >= self.grid_size
+                ):
+                    continue
+
+                if next_position == target:
+                    return distance + 1
+
+                if next_position in blocked:
+                    continue
+
+                next_state = (next_x, next_y, next_direction)
+
+                if next_state in visited:
+                    continue
+
+                visited.add(next_state)
+
+                queue.append((next_x, next_y, next_direction, distance + 1))
+
+        return None
+
     def step(
         self,
         action: int,
@@ -182,6 +243,8 @@ class SnakePixelEnv(gym.Env):
 
         if not self.action_space.contains(action):
             raise ValueError(f"Invalid action {action!r}; expected 0, 1, or 2")
+
+        old_potential = self._get_potential()
 
         if action == 0:
             self.direction = (self.direction - 1) % 4
@@ -191,8 +254,6 @@ class SnakePixelEnv(gym.Env):
         dx, dy = self._MOVES[self.direction]
         head_x, head_y = self.snake[0]
         new_head = [head_x + dx, head_y + dy]
-
-        old_distance = abs(head_x - self.apple[0]) + abs(head_y - self.apple[1])
 
         hit_wall = (
             new_head[0] < 0
@@ -207,50 +268,79 @@ class SnakePixelEnv(gym.Env):
         hit_self = new_head in body_to_check
 
         if hit_wall or hit_self:
+            shaping_reward = self._calculate_shaping_reward(old_potential, 0.0)
+
+            reward = self.COLLISION_REWARD + shaping_reward
+
             info = {
                 "score": self.score,
                 "length": len(self.snake),
                 "collision": "wall" if hit_wall else "self",
-                "distance_reward": 0.0,
+                "distance_reward": shaping_reward,
             }
 
-            return self._get_obs(), -3.0, True, False, info
-
-        new_distance = abs(new_head[0] - self.apple[0]) + abs(
-            new_head[1] - self.apple[1]
-        )
-
-        distance_reward = self.DISTANCE_REWARD * (old_distance - new_distance)
+            return self._get_obs(), reward, True, False, info
 
         self.snake.insert(0, new_head)
 
         if is_eating:
-            reward = 25.0 + distance_reward
             self.score += 1
 
             apple_placed = self._place_apple()
 
             if not apple_placed:
+                shaping_reward = self._calculate_shaping_reward(old_potential, 0.0)
+
+                reward = self.APPLE_REWARD + shaping_reward
+
                 info = {
                     "score": self.score,
                     "length": len(self.snake),
                     "board_filled": True,
-                    "distance_reward": distance_reward,
+                    "distance_reward": shaping_reward,
                 }
 
                 return self._get_obs(), reward, True, False, info
 
+            base_reward = self.APPLE_REWARD
+
         else:
-            reward = -0.1 + distance_reward
             self.snake.pop()
+            base_reward = self.STEP_REWARD
+
+        new_potential = self._get_potential()
+
+        shaping_reward = self._calculate_shaping_reward(old_potential, new_potential)
+
+        reward = base_reward + shaping_reward
 
         info = {
             "score": self.score,
             "length": len(self.snake),
-            "distance_reward": distance_reward,
+            "distance_reward": shaping_reward,
         }
 
         return self._get_obs(), reward, False, False, info
+
+    def _get_potential(self) -> float:
+        distance = self._bfs_distance(
+            tuple(self.snake[0]), tuple(self.apple), self.snake, self.direction
+        )
+
+        max_distance = 2 * (self.grid_size - 1)
+
+        if distance is None:
+            distance = max_distance
+        else:
+            distance = min(distance, max_distance)
+
+        return -self.DISTANCE_REWARD * distance
+
+    def _calculate_shaping_reward(
+        self, old_potential: float, new_potential: float
+    ) -> float:
+
+        return self.SHAPING_GAMMA * new_potential - old_potential
 
     def render(self) -> np.ndarray | None:
         if self.render_mode == "rgb_array":
